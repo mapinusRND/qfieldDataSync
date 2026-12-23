@@ -1305,46 +1305,58 @@ def sync_single_project(project_data):
         print(f"    ⚠️ {p_name} 처리 실패: {e}")
 
 
+def _latest_finished_job(cur, project_id, job_type, project_match_sql):
+    cur.execute(f"""
+        SELECT id, finished_at
+        FROM public.core_job
+        WHERE {project_match_sql}
+          AND type = %s
+          AND status = 'finished'
+        ORDER BY finished_at DESC
+        LIMIT 1
+    """, (project_id, job_type))
+    return cur.fetchone()
+
+
+def _build_project_sync_token(cur, project_id, job_match_sql, project_match_sql):
+    """
+    앱 delta와 QGIS 파일 업로드를 모두 변경으로 인식합니다.
+    QGIS에서 객체를 추가해 올리면 delta_apply가 아니라
+    process_projectfile / data_last_updated_at만 갱신됩니다.
+    """
+    delta_row = _latest_finished_job(cur, project_id, 'delta_apply', job_match_sql)
+    file_row = _latest_finished_job(cur, project_id, 'process_projectfile', job_match_sql)
+
+    cur.execute(f"""
+        SELECT id, data_last_updated_at
+        FROM public.core_project
+        WHERE {project_match_sql}
+    """, (project_id,))
+    proj_row = cur.fetchone()
+    if not proj_row:
+        return "PROJECT_NOT_FOUND"
+
+    parts = []
+    if delta_row and delta_row['finished_at']:
+        parts.append(f"delta_{str(delta_row['id'])}_{str(delta_row['finished_at'])}")
+    if file_row and file_row['finished_at']:
+        parts.append(f"file_{str(file_row['id'])}_{str(file_row['finished_at'])}")
+    if proj_row['data_last_updated_at']:
+        parts.append(f"upd_{str(proj_row['data_last_updated_at'])}")
+    if not parts:
+        return "NO_JOB"
+    return "|".join(parts)
+
+
 def get_latest_job_id(project_id):
     """
-    212 DB의 core_job 테이블에서 delta_apply 완료 시각을 직접 조회
+    212 DB에서 앱 동기화(delta_apply)와 QGIS 파일 업로드를 함께 조회합니다.
     """
     conn = None
     try:
         conn = get_qfc_db_conn()
         cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
-
-        # ✅ delta_apply job finished_at 직접 조회
-        cur.execute("""
-            SELECT id, finished_at
-            FROM public.core_job
-            WHERE project_id = %s::uuid
-              AND type = 'delta_apply'
-              AND status = 'finished'
-            ORDER BY finished_at DESC
-            LIMIT 1
-        """, (project_id,))
-
-        job_row = cur.fetchone()
-
-        if job_row and job_row['finished_at']:
-            return f"delta_{str(job_row['id'])}_{str(job_row['finished_at'])}"
-
-        # ✅ delta_apply job 없으면 data_last_updated_at 폴백
-        cur.execute("""
-            SELECT id, data_last_updated_at
-            FROM public.core_project
-            WHERE id = %s::uuid
-        """, (project_id,))
-
-        proj_row = cur.fetchone()
-        if not proj_row:
-            return "PROJECT_NOT_FOUND"
-        if not proj_row['data_last_updated_at']:
-            return "NO_JOB"
-
-        return f"proj_{str(proj_row['data_last_updated_at'])}"
-
+        return _build_project_sync_token(cur, project_id, "project_id = %s::uuid", "id = %s::uuid")
     except Exception as e:
         err = str(e)
         # uuid 캐스팅 오류 시 캐스팅 없이 재시도
@@ -1352,17 +1364,9 @@ def get_latest_job_id(project_id):
             try:
                 conn2 = get_qfc_db_conn()
                 cur2 = conn2.cursor(cursor_factory=psycopg2.extras.DictCursor)
-                cur2.execute("""
-                    SELECT id, finished_at FROM public.core_job
-                    WHERE project_id::text = %s
-                      AND type = 'delta_apply' AND status = 'finished'
-                    ORDER BY finished_at DESC LIMIT 1
-                """, (project_id,))
-                row = cur2.fetchone()
+                token = _build_project_sync_token(cur2, project_id, "project_id::text = %s", "id::text = %s")
                 conn2.close()
-                if row and row['finished_at']:
-                    return f"delta_{str(row['id'])}_{str(row['finished_at'])}"
-                return "NO_JOB"
+                return token
             except:
                 pass
         print(f"    ⚠️ [Job DB 조회 오류] {project_id}: {e}")
@@ -1370,6 +1374,27 @@ def get_latest_job_id(project_id):
     finally:
         if conn:
             conn.close()
+
+
+def project_has_running_file_process(project_id):
+    """QGIS 업로드 직후 process_projectfile이 끝나기 전에는 동기화를 미룹니다."""
+    conn = None
+    try:
+        conn = get_qfc_db_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT 1
+            FROM public.core_job
+            WHERE project_id = %s::uuid
+              AND type = 'process_projectfile'
+              AND status IN ('pending', 'queued', 'started')
+            LIMIT 1
+        """, (project_id,))
+        return cur.fetchone() is not None
+    except Exception as e:
+        print(f"    ⚠️ [파일 처리 상태 조회 오류] {project_id}: {e}")
+        return False
+    finally:
         if conn:
             conn.close()
 
@@ -1886,6 +1911,9 @@ while True:
                 continue
 
             if current_job_id == "JOB_CHECK_ERROR":
+                continue
+
+            if project_has_running_file_process(p_id):
                 continue
 
             needs_sync = (
