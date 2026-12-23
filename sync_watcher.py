@@ -45,7 +45,7 @@ DB_PORT = 5432
 DB_NAME = "rnddb"
 DB_USER = "postgres"
 DB_PASS = "1q2w3e4r"
-DB_URL = f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+DB_URL = f"postgresql+psycopg2://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 AUDIO_FILE_CACHE = {}
 # ========== 기타 경로 및 환경 설정 ==========
 # 실행 환경(로컬 vs 도커)에 따라 파일 저장 경로를 동적으로 설정합니다.
