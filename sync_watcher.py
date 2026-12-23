@@ -1,6 +1,10 @@
 import time
 import os
+import json
+import uuid
 import shutil
+import tempfile
+import xml.etree.ElementTree as ET
 import geopandas as gpd
 import pandas as pd
 import psycopg2
@@ -9,6 +13,9 @@ from sqlalchemy import create_engine, text
 from datetime import datetime
 from qfieldcloud_sdk import sdk
 from shapely.wkb import dumps as wkb_dumps
+from shapely.wkb import loads as wkb_loads
+from shapely.ops import transform as shapely_transform
+from pyproj import Transformer
 from psycopg2.extras import execute_batch
 
 # ========== 외부 모듈 로드: Speech-To-Text (STT) ==========
@@ -51,6 +58,7 @@ else:
 
 TARGET_SCHEMA = "qfield"         # 215 DB 내에서 분석 완료된 데이터를 관리할 전용 스키마 명칭
 CHECK_INTERVAL = 30              # 새로운 데이터(Job)가 있는지 체크하는 루프 주기 (초 단위)
+WEB_SYNC_CLIENT_ID = str(uuid.uuid4())  # 웹→앱 delta 전송 시 QFieldCloud가 요구하는 clientId
 
 # [기준 정보 테이블] 215 서버의 disaster.qfield_info 테이블:
 # 수집된 데이터가 '화재', '침수' 등 어떤 타입인지 컬럼 구성을 통해 판별하기 위한 딕셔너리형 기준 정보
@@ -102,6 +110,43 @@ def get_qfc_db_conn():
 # 프로그램 시작 시 215 서버에 데이터 저장용 스키마(qfield)가 없다면 미리 생성합니다.
 with db_engine.begin() as conn:
     conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {TARGET_SCHEMA}"))
+    conn.execute(text(f"""
+        CREATE TABLE IF NOT EXISTS {TARGET_SCHEMA}.qfield_data_manage (
+            seq SERIAL PRIMARY KEY,
+            id TEXT,
+            name TEXT,
+            gpkg_name TEXT,
+            table_name TEXT,
+            owner TEXT,
+            qfield_type TEXT,
+            layer_name TEXT,
+            use_yn CHAR(1) DEFAULT 'y',
+            reg_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            update_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT unique_gpkg_per_project UNIQUE (id, gpkg_name)
+        )
+    """))
+    conn.execute(text(f"""
+        ALTER TABLE {TARGET_SCHEMA}.qfield_data_manage
+        ADD COLUMN IF NOT EXISTS use_yn CHAR(1) DEFAULT 'y'
+    """))
+    conn.execute(text(f"""
+        ALTER TABLE {TARGET_SCHEMA}.qfield_data_manage
+        ADD COLUMN IF NOT EXISTS layer_name TEXT
+    """))
+    conn.execute(text(f"""
+        CREATE TABLE IF NOT EXISTS {TARGET_SCHEMA}.qfield_total_seq_registry (
+            source_table TEXT NOT NULL,
+            origin_seq INTEGER NOT NULL,
+            qfield_type TEXT NOT NULL,
+            view_seq INTEGER NOT NULL,
+            total_seq TEXT NOT NULL,
+            assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (source_table, origin_seq),
+            UNIQUE (total_seq),
+            UNIQUE (qfield_type, view_seq)
+        )
+    """))
 
 # ---------- qfield_info (기준 정보) 관리 함수 ----------
 def get_qfield_info_column_lists():
@@ -200,128 +245,366 @@ def grant_admin_permission_via_db(project_id):
 
 
 # ============================
-# 🔥 성능 개선된 핵심 함수
+# 증분 동기화 보조 함수
 # ============================
+SYNC_META_COLS = {
+    'seq', 'fid', 'platform_type', 'use_yn', 'update_at', 'synced_at',
+    'sync_snapshot', 'owner', 'reg_date'
+}
+
+
+def _normalize_compare_value(val):
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, datetime):
+        return val.strftime('%Y-%m-%d %H:%M:%S')
+    if isinstance(val, str):
+        text_val = val.strip()
+        return text_val if text_val else None
+    return str(val)
+
+
+def _geom_to_wkb(geom):
+    if geom is None:
+        return None
+    try:
+        if pd.isna(geom):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(geom, memoryview):
+        geom = bytes(geom)
+    if isinstance(geom, str):
+        text_geom = geom.strip()
+        if not text_geom:
+            return None
+        try:
+            geom = wkb_loads(text_geom, hex=True)
+        except Exception:
+            try:
+                from shapely import wkt as shapely_wkt
+                geom = shapely_wkt.loads(text_geom)
+            except Exception:
+                return None
+    elif isinstance(geom, (bytes, bytearray)):
+        try:
+            geom = wkb_loads(bytes(geom))
+        except Exception:
+            try:
+                geom = wkb_loads(bytes(geom), hex=True)
+            except Exception:
+                return None
+    if geom is None or isinstance(geom, str) or getattr(geom, 'is_empty', False):
+        return None
+    return geom
+
+
+def _geom_signature(geom):
+    geom = _geom_to_wkb(geom)
+    if geom is None or not hasattr(geom, 'wkb_hex'):
+        return None
+    return geom.wkb_hex
+
+
+def _row_snapshot(row_dict, survey_cols, geom_col=None):
+    snap = {}
+    for col in survey_cols:
+        snap[col] = _normalize_compare_value(row_dict.get(col))
+    if geom_col:
+        snap['__geometry__'] = _geom_signature(row_dict.get(geom_col))
+    return snap
+
+
+def _snapshot_equals(left, right):
+    if not left or not right:
+        return False
+    keys = set(left.keys()) | set(right.keys())
+    for key in keys:
+        if _normalize_compare_value(left.get(key)) != _normalize_compare_value(right.get(key)):
+            return False
+    return True
+
+
+def _refresh_sync_snapshot(cur, schema, table_name, seq, snapshot, fid=None):
+    """웹 수정이 앱에 반영된 뒤 스냅샷을 현재 값으로 맞춰 재감지를 막습니다."""
+    if fid is None:
+        cur.execute(
+            f'UPDATE {schema}."{table_name}" SET synced_at = %s, sync_snapshot = %s::jsonb WHERE seq = %s',
+            (datetime.now(), json.dumps(snapshot, ensure_ascii=False), seq)
+        )
+        return
+    cur.execute(
+        f'UPDATE {schema}."{table_name}" SET fid = %s, synced_at = %s, sync_snapshot = %s::jsonb WHERE seq = %s',
+        (fid, datetime.now(), json.dumps(snapshot, ensure_ascii=False), seq)
+    )
+
+
+def ensure_feature_table(cur, schema, table_name, final_cols, d_date_cols, geom_col):
+    cur.execute("""
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = %s
+    """, (schema, table_name))
+    existing_cols = {r[0] for r in cur.fetchall()}
+
+    if not existing_cols:
+        col_defs = [
+            'seq SERIAL PRIMARY KEY',
+            'fid INTEGER',
+            'platform_type SMALLINT DEFAULT 1'
+        ]
+        for col in final_cols:
+            if col.lower() in {c.lower() for c in d_date_cols}:
+                col_defs.append(f'"{col}" TIMESTAMP')
+            else:
+                col_defs.append(f'"{col}" TEXT')
+        col_defs.extend([
+            "use_yn CHAR(1) DEFAULT 'y'",
+            "update_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+            "synced_at TIMESTAMP",
+            "sync_snapshot JSONB"
+        ])
+        if geom_col:
+            col_defs.append(f'"{geom_col}" GEOMETRY(Geometry, 3857)')
+        cur.execute(f'CREATE TABLE {schema}."{table_name}" ({", ".join(col_defs)})')
+        if geom_col:
+            index_name = f"idx_{table_name}_{geom_col}"
+            cur.execute(f'''
+                CREATE INDEX "{index_name}"
+                ON {schema}."{table_name}"
+                USING GIST ("{geom_col}")
+            ''')
+            print(f"        🗂️ [인덱스 생성] {index_name}")
+    else:
+        for col in final_cols:
+            if col not in existing_cols:
+                col_type = 'TIMESTAMP' if col.lower() in {c.lower() for c in d_date_cols} else 'TEXT'
+                cur.execute(f'ALTER TABLE {schema}."{table_name}" ADD COLUMN IF NOT EXISTS "{col}" {col_type}')
+        if geom_col and geom_col not in existing_cols:
+            cur.execute(
+                f'ALTER TABLE {schema}."{table_name}" ADD COLUMN IF NOT EXISTS "{geom_col}" GEOMETRY(Geometry, 3857)'
+            )
+
+    cur.execute(f'ALTER TABLE {schema}."{table_name}" ADD COLUMN IF NOT EXISTS fid INTEGER')
+    cur.execute(f'ALTER TABLE {schema}."{table_name}" ADD COLUMN IF NOT EXISTS update_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP')
+    cur.execute(f'ALTER TABLE {schema}."{table_name}" ADD COLUMN IF NOT EXISTS synced_at TIMESTAMP')
+    cur.execute(f'ALTER TABLE {schema}."{table_name}" ADD COLUMN IF NOT EXISTS sync_snapshot JSONB')
+    cur.execute(f'''
+        CREATE UNIQUE INDEX IF NOT EXISTS "ux_{table_name}_fid"
+        ON {schema}."{table_name}" (fid)
+        WHERE fid IS NOT NULL
+    ''')
+
+
+def _build_feature_values(row_dict, final_cols, d_date_cols, audio_cache, geom_col):
+    values = {}
+    for col in final_cols:
+        if col.endswith('_txt'):
+            origin = col[:-4]
+            file = row_dict.get(origin)
+            stt_val = ""
+            if isinstance(file, str) and file.strip():
+                filename = os.path.basename(file)
+                path = audio_cache.get(filename)
+                if path and dc:
+                    try:
+                        stt_val = dc.read_audio(path)
+                    except Exception:
+                        pass
+            values[col] = stt_val
+        elif col.lower() in {c.lower() for c in d_date_cols}:
+            values[col] = _parse_timestamp(row_dict.get(col))
+        else:
+            val = row_dict.get(col)
+            values[col] = None if pd.isna(val) else val
+        geom_wkb = None
+    if geom_col:
+        geom = _geom_to_wkb(row_dict.get(geom_col))
+        geom_wkb = wkb_dumps(geom, hex=True, srid=3857) if geom is not None else None
+    return values, geom_wkb
+
+
 def save_gdf_direct(gdf, table_name, schema, project_path, owner_name, allowed_columns=None):
-    print(f"        💾 [DB 저장 시작] 테이블: {table_name}")
+    """
+    테이블을 유지한 채 GPKG fid 기준으로 INSERT/UPDATE 합니다.
+    웹에서 수정한 행은 앱 값으로 덮어쓰지 않고, 이후 역동기화에서 앱으로 올립니다.
+    """
+    print(f"        💾 [DB 증분 저장 시작] 테이블: {table_name}")
 
     conn = None
     try:
         conn = get_pg_conn()
-        cur = conn.cursor()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
 
         is_geo = isinstance(gdf, gpd.GeoDataFrame) and gdf.geometry is not None
         geom_col = gdf.geometry.name if is_geo else None
 
-        # === 컬럼 필터 ===
         if allowed_columns:
             allowed_lower = set(c.lower() for c in allowed_columns)
-            source_cols = [c for c in gdf.columns if c != geom_col and c.lower() in allowed_lower]
+            source_cols = [c for c in gdf.columns if c not in ('fid', geom_col) and c.lower() in allowed_lower]
         else:
-            source_cols = [c for c in gdf.columns if c != geom_col]
+            source_cols = [c for c in gdf.columns if c not in ('fid', geom_col)]
 
-        # === STT 컬럼 추가 ===
         final_cols = []
         for c in source_cols:
             final_cols.append(c)
             if 'record' in c.lower():
                 final_cols.append(c + '_txt')
 
-        # ✅ d_date 컬럼 여부 확인 (대소문자 무관)
         d_date_cols = set(c for c in final_cols if c.lower().endswith('d_date'))
+        survey_cols = [c for c in final_cols if not c.endswith('_txt')]
 
-        # === 테이블 생성 ===
-        col_defs = ['seq SERIAL PRIMARY KEY', 'platform_type SMALLINT DEFAULT 1']
-        for col in final_cols:
-            if col.lower() in {c.lower() for c in d_date_cols}:
-                col_defs.append(f'"{col}" TIMESTAMP')          # ✅ d_date → TIMESTAMP
-            else:
-                col_defs.append(f'"{col}" TEXT')
-        col_defs.append("use_yn CHAR(1) DEFAULT 'y'")
-        if is_geo:
-            col_defs.append(f'"{geom_col}" GEOMETRY(Geometry, 3857)')
-
-        cur.execute(f'DROP TABLE IF EXISTS {schema}."{table_name}" CASCADE')
-        cur.execute(f'CREATE TABLE {schema}."{table_name}" ({", ".join(col_defs)})')
-
-        # ✅ geometry 컬럼에 GiST 인덱스 생성
-        if is_geo:
-            index_name = f"idx_{table_name}_{geom_col}"
-            cur.execute(f"""
-                CREATE INDEX "{index_name}"
-                ON {schema}."{table_name}"
-                USING GIST ("{geom_col}")
-            """)
-            print(f"        🗂️ [인덱스 생성] {index_name}")
-
-        # === AUDIO 캐시 생성 ===
+        ensure_feature_table(cur, schema, table_name, final_cols, d_date_cols, geom_col)
         audio_cache = build_audio_cache(project_path)
 
-        insert_cols = ['platform_type'] + final_cols + ['use_yn']
-        if is_geo:
-            insert_cols.append(geom_col)
-
-        placeholders = []
-        for col in insert_cols:
-            if col in d_date_cols:
-                placeholders.append('%s::timestamp')           # ✅ d_date → 캐스팅
-            elif col == geom_col:
-                placeholders.append('%s::geometry')
+        cur.execute(f'SELECT * FROM {schema}."{table_name}"')
+        existing_rows = cur.fetchall()
+        by_fid = {}
+        unmatched = []
+        for row in existing_rows:
+            if row['fid'] is not None:
+                by_fid[int(row['fid'])] = row
             else:
-                placeholders.append('%s')
+                unmatched.append(row)
 
-        sql = f'''
-            INSERT INTO {schema}."{table_name}"
-            ({", ".join([f'"{c}"' for c in insert_cols])})
-            VALUES ({", ".join(placeholders)})
-        '''
+        current_fids = []
+        inserted = updated = preserved = 0
 
-        # === batch 데이터 생성 ===
-        batch_data = []
+        for rec in gdf.itertuples(index=False):
+            row_dict = rec._asdict()
+            fid = row_dict.get('fid')
+            if fid is None or (isinstance(fid, float) and pd.isna(fid)):
+                continue
+            fid = int(fid)
+            current_fids.append(fid)
 
-        for row in gdf.itertuples(index=False):
-            row_dict = row._asdict()
-            values = [1]
+            values, geom_wkb = _build_feature_values(row_dict, final_cols, d_date_cols, audio_cache, geom_col)
+            app_snapshot = _row_snapshot(
+                {**values, geom_col: row_dict.get(geom_col)} if geom_col else values,
+                survey_cols,
+                geom_col
+            )
+
+            db_row = by_fid.get(fid)
+            if db_row is None and unmatched:
+                # 기존 DROP 재적재 테이블은 fid가 없으므로 geometry로 한 번 맞춰 줍니다.
+                match_idx = None
+                app_sig = app_snapshot.get('__geometry__')
+                for idx, candidate in enumerate(unmatched):
+                    if geom_col and app_sig and _geom_signature(candidate.get(geom_col)) == app_sig:
+                        match_idx = idx
+                        break
+                if match_idx is None and len(unmatched) == 1 and len(gdf) == 1:
+                    match_idx = 0
+                if match_idx is not None:
+                    db_row = unmatched.pop(match_idx)
+
+            if db_row is None:
+                insert_cols = ['fid', 'platform_type'] + final_cols + ['use_yn', 'update_at', 'synced_at', 'sync_snapshot']
+                insert_vals = [fid, 1]
+                placeholders = ['%s', '%s']
+                for col in final_cols:
+                    insert_vals.append(values[col])
+                    placeholders.append('%s::timestamp' if col in d_date_cols else '%s')
+                insert_vals.extend(['y', datetime.now(), datetime.now(), json.dumps(app_snapshot, ensure_ascii=False)])
+                placeholders.extend(['%s', '%s', '%s', '%s::jsonb'])
+                if geom_col:
+                    insert_cols.append(geom_col)
+                    insert_vals.append(geom_wkb)
+                    placeholders.append('%s::geometry')
+                sql = f'''
+                    INSERT INTO {schema}."{table_name}"
+                    ({", ".join([f'"{c}"' for c in insert_cols])})
+                    VALUES ({", ".join(placeholders)})
+                '''
+                cur.execute(sql, insert_vals)
+                inserted += 1
+                continue
+
+            db_snapshot = _row_snapshot(dict(db_row), survey_cols, geom_col)
+            stored_snapshot = db_row.get('sync_snapshot')
+            if isinstance(stored_snapshot, str):
+                stored_snapshot = json.loads(stored_snapshot)
+            web_dirty = bool(stored_snapshot) and not _snapshot_equals(db_snapshot, stored_snapshot)
+            app_changed = (not stored_snapshot) or (not _snapshot_equals(app_snapshot, stored_snapshot))
+
+            # 웹 수정이 이미 앱에 반영되어 DB와 GPKG가 같으면 스냅샷만 갱신합니다.
+            if web_dirty and _snapshot_equals(db_snapshot, app_snapshot):
+                _refresh_sync_snapshot(cur, schema, table_name, db_row['seq'], db_snapshot, fid)
+                updated += 1
+                continue
+
+            # 웹만 수정된 행은 앱 값으로 덮지 않습니다.
+            if web_dirty and not app_changed:
+                cur.execute(
+                    f'UPDATE {schema}."{table_name}" SET fid = %s WHERE seq = %s',
+                    (fid, db_row['seq'])
+                )
+                preserved += 1
+                continue
+
+            # 양쪽이 모두 바뀌면 웹 수정 시각이 더 늦을 때 웹 값을 유지합니다.
+            if web_dirty and app_changed:
+                web_time = db_row.get('update_at')
+                synced_time = db_row.get('synced_at')
+                if web_time and synced_time and web_time > synced_time:
+                    cur.execute(
+                        f'UPDATE {schema}."{table_name}" SET fid = %s WHERE seq = %s',
+                        (fid, db_row['seq'])
+                    )
+                    preserved += 1
+                    continue
+
+            set_parts = ['fid = %s', "use_yn = 'y'", 'update_at = %s', 'synced_at = %s', 'sync_snapshot = %s::jsonb']
+            update_vals = [fid, datetime.now(), datetime.now(), json.dumps(app_snapshot, ensure_ascii=False)]
             for col in final_cols:
-                if col.endswith('_txt'):
-                    origin = col[:-4]
-                    file = row_dict.get(origin)
-                    stt_val = ""
-                    if isinstance(file, str) and file.strip():
-                        filename = os.path.basename(file)
-                        path = audio_cache.get(filename)
-                        if path and dc:
-                            try:
-                                stt_val = dc.read_audio(path)
-                            except:
-                                pass
-                    values.append(stt_val)
+                if col.endswith('_txt') and not values[col] and db_row.get(col):
+                    continue
+                set_parts.append(f'"{col}" = %s' + ('::timestamp' if col in d_date_cols else ''))
+                update_vals.append(values[col])
+            if geom_col:
+                set_parts.append(f'"{geom_col}" = %s::geometry')
+                update_vals.append(geom_wkb)
+            update_vals.append(db_row['seq'])
+            cur.execute(
+                f'UPDATE {schema}."{table_name}" SET {", ".join(set_parts)} WHERE seq = %s',
+                update_vals
+            )
+            updated += 1
 
-                elif col.lower() in {c.lower() for c in d_date_cols}:
-                    # ✅ d_date: 파싱 후 datetime 또는 None 삽입
-                    val = row_dict.get(col)
-                    values.append(_parse_timestamp(val))
-
-                else:
-                    val = row_dict.get(col)
-                    values.append(None if pd.isna(val) else val)
-
-            values.append('y')
-            if is_geo:
-                geom = row_dict.get(geom_col)
-                values.append(wkb_dumps(geom, hex=True, srid=3857) if geom else None)
-            batch_data.append(values)
-
-        # === batch insert ===
-        execute_batch(cur, sql, batch_data, page_size=1000)
+        if current_fids:
+            cur.execute(
+                f'''
+                UPDATE {schema}."{table_name}"
+                SET use_yn = 'n', update_at = %s, synced_at = %s
+                WHERE use_yn = 'y' AND fid IS NOT NULL AND fid <> ALL(%s)
+                ''',
+                (datetime.now(), datetime.now(), current_fids)
+            )
+        elif existing_rows:
+            cur.execute(
+                f'''
+                UPDATE {schema}."{table_name}"
+                SET use_yn = 'n', update_at = %s, synced_at = %s
+                WHERE use_yn = 'y'
+                ''',
+                (datetime.now(), datetime.now())
+            )
 
         conn.commit()
-        print(f"        ✅ [DB 저장 성공] {table_name}")
+        print(f"        ✅ [DB 증분 저장 성공] {table_name} insert={inserted}, update={updated}, keep_web={preserved}")
 
     except Exception as e:
         if conn:
             conn.rollback()
         print(f"        ❌ [DB 저장 실패] {e}")
+        import traceback
+        traceback.print_exc()
     finally:
         if conn:
             cur.close()
@@ -365,10 +648,29 @@ def process_gpkg_to_db(project_id, project_path, project_name, owner):
             ALTER TABLE {TARGET_SCHEMA}.qfield_data_manage
             ADD COLUMN IF NOT EXISTS use_yn CHAR(1) DEFAULT 'y'
         """))
+        conn.execute(text(f"""
+            ALTER TABLE {TARGET_SCHEMA}.qfield_data_manage
+            ADD COLUMN IF NOT EXISTS layer_name TEXT
+        """))
         conn.commit()
 
     any_updated, global_table_index = False, 1
     if not os.path.exists(project_path): return False
+
+    existing_tables = {}
+    with db_engine.connect() as conn:
+        rows = conn.execute(text(f"""
+            SELECT gpkg_name, table_name
+            FROM {TARGET_SCHEMA}.qfield_data_manage
+            WHERE id = :pid
+        """), {"pid": project_id}).fetchall()
+        for gpkg_name, table_name in rows:
+            existing_tables[gpkg_name] = table_name
+            try:
+                suffix = int(str(table_name).rsplit('_', 1)[-1])
+                global_table_index = max(global_table_index, suffix + 1)
+            except ValueError:
+                pass
 
     files = [f for f in os.listdir(project_path) if f.endswith(".gpkg")]
 
@@ -383,12 +685,14 @@ def process_gpkg_to_db(project_id, project_path, project_name, owner):
                 if layer_name.lower() in ['layer_styles', 'geopackage_contents', 'gpkg_contents']:
                     continue
 
-                gdf = gpd.read_file(gpkg_path, layer=layer_name)
-                if gdf.empty: continue
+                gdf = gpd.read_file(gpkg_path, layer=layer_name, fid_as_index=True)
+                gdf = gdf.reset_index()
+                if 'fid' not in gdf.columns and gdf.index.name == 'fid':
+                    gdf = gdf.reset_index()
 
                 is_geo = (isinstance(gdf, gpd.GeoDataFrame) and gdf.geometry is not None)
                 geom_col = gdf.geometry.name if is_geo else None
-                gpkg_columns = [c for c in gdf.columns if c != geom_col]
+                gpkg_columns = [c for c in gdf.columns if c not in (geom_col, 'fid')]
 
                 matched_type, matched_col_list = find_matching_qfield_type(gpkg_columns, qfield_info_map)
 
@@ -396,34 +700,46 @@ def process_gpkg_to_db(project_id, project_path, project_name, owner):
                     print(f"        ⏭️ [스킵] '{layer_name}' - 매칭 타입 없음")
                     continue
 
+                # 빈 레이어는 기존 테이블이 있을 때만 삭제 반영을 위해 처리합니다.
+                if gdf.empty and file_stem not in existing_tables:
+                    print(f"        ⏭️ [스킵] '{layer_name}' - 빈 레이어")
+                    continue
+
                 print(f"        ✅ [매칭 성공] type='{matched_type}'")
 
-                gdf = gdf.to_crs(epsg=3857) if gdf.crs else gdf.set_crs(epsg=5186).to_crs(epsg=3857)
-                gdf = gdf.assign(owner=owner, reg_date=now, update_at=now)
+                if is_geo:
+                    gdf = gdf.to_crs(epsg=3857) if gdf.crs else gdf.set_crs(epsg=5186).to_crs(epsg=3857)
 
-                table_name = f"{clean_owner}_{short_id}_{global_table_index}"
+                table_name = existing_tables.get(file_stem)
+                if not table_name:
+                    table_name = f"{clean_owner}_{short_id}_{global_table_index}"
+                    global_table_index += 1
+                    existing_tables[file_stem] = table_name
+
                 save_gdf_direct(gdf, table_name, TARGET_SCHEMA, project_path, owner, allowed_columns=matched_col_list)
 
                 with db_engine.connect() as conn:
                     conn.execute(text(f"""
                         INSERT INTO {TARGET_SCHEMA}.qfield_data_manage
-                            (id, name, gpkg_name, table_name, owner, qfield_type, use_yn, reg_date, update_at)
+                            (id, name, gpkg_name, table_name, owner, qfield_type, layer_name, use_yn, reg_date, update_at)
                         VALUES
-                            (:pid, :pname, :gname, :tname, :owner, :qtype, 'y', :now, :now)
+                            (:pid, :pname, :gname, :tname, :owner, :qtype, :lname, 'y', :now, :now)
                         ON CONFLICT (id, gpkg_name) DO UPDATE SET
                             name = EXCLUDED.name,
                             table_name = EXCLUDED.table_name,
                             owner = EXCLUDED.owner,
                             qfield_type = EXCLUDED.qfield_type,
+                            layer_name = EXCLUDED.layer_name,
                             use_yn = 'y',                          -- ✅ 재등록 시 use_yn 복구
                             update_at = EXCLUDED.update_at
                     """), {
                         "pid": project_id, "pname": project_name, "gname": file_stem,
-                        "tname": table_name, "owner": owner, "qtype": matched_type, "now": now
+                        "tname": table_name, "owner": owner, "qtype": matched_type,
+                        "lname": layer_name, "now": now
                     })
                     conn.commit()
 
-                any_updated, global_table_index = True, global_table_index + 1
+                any_updated = True
 
         except Exception as e:
             print(f"        ⚠️ {file} 처리 중 에러: {e}")
@@ -434,6 +750,185 @@ def process_gpkg_to_db(project_id, project_path, project_name, owner):
     return any_updated
 
 
+def ensure_total_seq_registry(cur):
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS {TARGET_SCHEMA}.qfield_total_seq_registry (
+            source_table TEXT NOT NULL,
+            origin_seq INTEGER NOT NULL,
+            qfield_type TEXT NOT NULL,
+            view_seq INTEGER NOT NULL,
+            total_seq TEXT NOT NULL,
+            assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (source_table, origin_seq),
+            UNIQUE (total_seq),
+            UNIQUE (qfield_type, view_seq)
+        )
+    """)
+
+
+def _table_column_names(cur, table_name):
+    cur.execute("""
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = %s
+        ORDER BY ordinal_position
+    """, (TARGET_SCHEMA, table_name))
+    return [r[0] for r in cur.fetchall()]
+
+
+def _facility_name_column(col_names):
+    for col in col_names:
+        if col.endswith('facilities_name'):
+            return col
+    return None
+
+
+def freeze_current_total_seq(cur):
+    """현재 뷰의 total_seq를 물리 행에 고정합니다. 이미 고정된 키는 바꾸지 않습니다."""
+    ensure_total_seq_registry(cur)
+    cur.execute(f"SELECT COUNT(*) FROM {TARGET_SCHEMA}.qfield_total_seq_registry")
+    if cur.fetchone()[0] > 0:
+        return True
+
+    cur.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.views
+            WHERE table_schema = %s AND table_name = 'v_total_qfield_data'
+        )
+    """, (TARGET_SCHEMA,))
+    if not cur.fetchone()[0]:
+        return True
+
+    cur.execute(f"""
+        SELECT total_seq, original_seq, source_table, qfield_type, facilities_name, geometry
+        FROM {TARGET_SCHEMA}.v_total_qfield_data
+        ORDER BY qfield_type, original_seq
+    """)
+    view_rows = cur.fetchall()
+    if not view_rows:
+        return True
+
+    unmatched = []
+    for view_row in view_rows:
+        table_name = view_row['source_table']
+        col_names = _table_column_names(cur, table_name)
+        if not col_names:
+            unmatched.append(view_row['total_seq'])
+            continue
+
+        name_col = _facility_name_column(col_names)
+        geom_col = 'geometry' if 'geometry' in col_names else None
+        select_cols = ['seq']
+        if name_col:
+            select_cols.append(f'"{name_col}" AS facilities_name')
+        if geom_col:
+            select_cols.append(f'"{geom_col}" AS geometry')
+        cur.execute(f'SELECT {", ".join(select_cols)} FROM {TARGET_SCHEMA}."{table_name}"')
+        physical_rows = cur.fetchall()
+
+        matched = None
+        view_name = view_row.get('facilities_name')
+        view_geom = _geom_signature(view_row.get('geometry'))
+        name_matches = [
+            row for row in physical_rows
+            if name_col and row.get('facilities_name') == view_name
+        ]
+        if len(name_matches) == 1:
+            matched = name_matches[0]
+        else:
+            geom_matches = [
+                row for row in physical_rows
+                if geom_col and view_geom and _geom_signature(row.get('geometry')) == view_geom
+            ]
+            if len(geom_matches) == 1:
+                matched = geom_matches[0]
+            elif len(physical_rows) == 1:
+                matched = physical_rows[0]
+
+        if matched is None:
+            unmatched.append(view_row['total_seq'])
+            continue
+
+        cur.execute(f"""
+            INSERT INTO {TARGET_SCHEMA}.qfield_total_seq_registry
+                (source_table, origin_seq, qfield_type, view_seq, total_seq)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (source_table, origin_seq) DO NOTHING
+        """, (
+            table_name,
+            int(matched['seq']),
+            view_row['qfield_type'],
+            int(view_row['original_seq']),
+            view_row['total_seq']
+        ))
+
+    if unmatched:
+        print(f"      ❌ [total_seq 고정 실패] 매칭되지 않은 키: {unmatched}")
+        return False
+
+    print(f"      🔒 [total_seq 고정] 현재 키 {len(view_rows)}건을 레지스트리에 저장")
+    return True
+
+
+def assign_missing_total_seq(cur):
+    """레지스트리에 없는 신규 행에만 다음 번호를 부여합니다. 기존 키는 재사용하지 않습니다."""
+    ensure_total_seq_registry(cur)
+    cur.execute(f"""
+        SELECT DISTINCT table_name, qfield_type
+        FROM {TARGET_SCHEMA}.qfield_data_manage
+        WHERE table_name IS NOT NULL AND qfield_type IS NOT NULL
+        ORDER BY qfield_type, table_name
+    """)
+    manage_rows = cur.fetchall()
+
+    next_seq = {}
+    cur.execute(f"""
+        SELECT qfield_type, COALESCE(MAX(view_seq), 0) AS max_seq
+        FROM {TARGET_SCHEMA}.qfield_total_seq_registry
+        GROUP BY qfield_type
+    """)
+    for row in cur.fetchall():
+        next_seq[row['qfield_type']] = int(row['max_seq'])
+
+    assigned = 0
+    for manage in manage_rows:
+        table_name = manage['table_name']
+        q_type = manage['qfield_type']
+        col_names = _table_column_names(cur, table_name)
+        if 'seq' not in col_names:
+            continue
+
+        cur.execute(f"""
+            SELECT d.seq
+            FROM {TARGET_SCHEMA}."{table_name}" d
+            LEFT JOIN {TARGET_SCHEMA}.qfield_total_seq_registry r
+              ON r.source_table = %s AND r.origin_seq = d.seq
+            WHERE r.origin_seq IS NULL
+            ORDER BY d.seq
+        """, (table_name,))
+        for row in cur.fetchall():
+            next_seq[q_type] = next_seq.get(q_type, 0) + 1
+            view_seq = next_seq[q_type]
+            total_seq = f"{q_type}_{view_seq}"
+            cur.execute(f"""
+                INSERT INTO {TARGET_SCHEMA}.qfield_total_seq_registry
+                    (source_table, origin_seq, qfield_type, view_seq, total_seq)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (source_table, origin_seq) DO NOTHING
+            """, (table_name, int(row['seq']), q_type, view_seq, total_seq))
+            assigned += 1
+
+    if assigned:
+        print(f"      ➕ [total_seq 신규 부여] {assigned}건")
+    return True
+
+
+def prepare_stable_total_seq(cur):
+    if not freeze_current_total_seq(cur):
+        return False
+    return assign_missing_total_seq(cur)
+
+
 def update_unified_view():
     print(f"    📊 [개별 뷰 갱신 시작 (순번 생성 로직 적용)]")
     conn = None
@@ -441,6 +936,10 @@ def update_unified_view():
         conn = get_pg_conn()
         conn.autocommit = True
         cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+
+        if not prepare_stable_total_seq(cur):
+            print("      ❌ [뷰 갱신 중단] total_seq 고정에 실패했습니다.")
+            return
 
         cur.execute(f"""
             SELECT DISTINCT qfield_type 
@@ -463,6 +962,7 @@ def update_unified_view():
 
             view_parts = []
             all_data_cols = []
+            table_metas = []
 
             for r in rows:
                 t_name = r['table_name']
@@ -477,7 +977,6 @@ def update_unified_view():
                 if not cur.fetchone()[0]:
                     continue
 
-                # ✅ geometry 컬럼명 확인
                 cur.execute(f"""
                     SELECT column_name
                     FROM information_schema.columns
@@ -488,36 +987,52 @@ def update_unified_view():
                 geom_row = cur.fetchone()
                 geom_col_name = geom_row[0] if geom_row else None
 
-                # ✅ seq, geometry 제외한 일반 컬럼 조회
                 cur.execute(f"""
                     SELECT column_name 
                     FROM information_schema.columns 
                     WHERE table_schema = %s AND table_name = %s
                       AND column_name != 'seq'
+                      AND column_name != 'fid'
+                      AND column_name != 'update_at'
+                      AND column_name != 'synced_at'
+                      AND column_name != 'sync_snapshot'
                       AND udt_name != 'geometry'
                     ORDER BY ordinal_position
                 """, (TARGET_SCHEMA, t_name))
-                col_rows = cur.fetchall()
-                col_names = [col[0] for col in col_rows]
-                all_data_cols = col_names
+                col_names = [col[0] for col in cur.fetchall()]
+                for col_name in col_names:
+                    if col_name not in all_data_cols:
+                        all_data_cols.append(col_name)
 
-                non_geom_cols = ", ".join([f'd."{c}"' for c in col_names])
+                table_metas.append({
+                    'row': r,
+                    'table_name': t_name,
+                    'reg_date_val': reg_date_val,
+                    'geom_col_name': geom_col_name,
+                    'col_names': col_names
+                })
 
-                # ✅ geometry 앞에 reg_date(테이블 등록시간) 삽입
+            for meta in table_metas:
+                r = meta['row']
+                t_name = meta['table_name']
+                col_names = meta['col_names']
+                geom_col_name = meta['geom_col_name']
+                non_geom_cols = ", ".join(
+                    [f'd."{c}"' if c in col_names else f'NULL AS "{c}"' for c in all_data_cols]
+                )
                 geom_part = f', d."{geom_col_name}"' if geom_col_name else ''
-
                 part = (
                     f"SELECT "
                     f"d.seq AS origin_seq, "
-                    f"'{reg_date_val}'::timestamp AS table_reg_date, "  # 정렬 기준 겸 뷰 노출용
+                    f"'{meta['reg_date_val']}'::timestamp AS table_reg_date, "
                     f"'{r['id']}'::text AS manage_id, "
                     f"'{r['name']}'::text AS project_name, "
                     f"'{r['gpkg_name']}'::text AS source_gpkg, "
                     f"'{t_name}'::text AS source_table, "
                     f"'{q_type}'::text AS qfield_type, "
-                    f"{non_geom_cols}, "                                # 일반 데이터 컬럼
-                    f"'{reg_date_val}'::timestamp AS added_at"          # ✅ geometry 앞 등록시간 컬럼
-                    f"{geom_part} "                                     # ✅ geometry 맨 마지막
+                    f"{non_geom_cols}, "
+                    f"'{meta['reg_date_val']}'::timestamp AS added_at"
+                    f"{geom_part} "
                     f"FROM {TARGET_SCHEMA}.\"{t_name}\" d"
                 )
                 view_parts.append(part)
@@ -527,20 +1042,22 @@ def update_unified_view():
                 union_sql = " UNION ALL ".join(view_parts)
 
                 outer_cols = ", ".join([f'sub."{c}"' for c in all_data_cols])
+                geom_col_name = next((m['geom_col_name'] for m in table_metas if m['geom_col_name']), None)
                 geom_outer = f', sub."{geom_col_name}"' if geom_col_name else ''
 
                 create_view_sql = (
                     f"CREATE VIEW {TARGET_SCHEMA}.{specific_view_name} AS "
                     f"SELECT "
-                    f"  ROW_NUMBER() OVER ("
-                    f"    ORDER BY sub.table_reg_date ASC, sub.origin_seq ASC"
-                    f"  ) AS seq, "
+                    f"  reg.view_seq AS seq, "
                     f"  sub.manage_id, sub.project_name, sub.source_gpkg, "
                     f"  sub.source_table, sub.qfield_type, "
                     f"  {outer_cols}, "                                 # 일반 데이터 컬럼
                     f"  sub.added_at"                                   # ✅ geometry 앞 등록시간
                     f"  {geom_outer} "                                  # ✅ geometry 맨 마지막
-                    f"FROM ({union_sql}) sub"
+                    f"FROM ({union_sql}) sub "
+                    f"JOIN {TARGET_SCHEMA}.qfield_total_seq_registry reg "
+                    f"  ON reg.source_table = sub.source_table "
+                    f" AND reg.origin_seq = sub.origin_seq"
                 )
 
                 try:
@@ -982,6 +1499,370 @@ def _parse_timestamp(val):
         return None
 
     return None
+
+
+def get_project_manage_rows(project_id):
+    conn = None
+    try:
+        conn = get_pg_conn()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+        cur.execute(f"""
+            SELECT id, name, gpkg_name, table_name, owner, qfield_type, layer_name
+            FROM {TARGET_SCHEMA}.qfield_data_manage
+            WHERE id = %s AND use_yn = 'y'
+        """, (project_id,))
+        return [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        print(f"    ⚠️ [관리 테이블 조회 실패] {project_id}: {e}")
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+
+def _table_columns(cur, table_name):
+    cur.execute("""
+        SELECT column_name, udt_name
+        FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = %s
+        ORDER BY ordinal_position
+    """, (TARGET_SCHEMA, table_name))
+    return cur.fetchall()
+
+
+def project_has_pending_web_changes(project_id):
+    """마지막 앱 동기화 스냅샷과 현재 DB 값이 다른 행이 있으면 웹 수정으로 봅니다."""
+    rows = get_project_manage_rows(project_id)
+    if not rows:
+        return False
+
+    conn = None
+    try:
+        conn = get_pg_conn()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+        for manage in rows:
+            table_name = manage['table_name']
+            cols = _table_columns(cur, table_name)
+            if not cols:
+                continue
+            col_names = [c['column_name'] for c in cols]
+            if 'sync_snapshot' not in col_names or 'fid' not in col_names:
+                continue
+            geom_col = next((c['column_name'] for c in cols if c['udt_name'] == 'geometry'), None)
+            survey_cols = [
+                c for c in col_names
+                if c not in SYNC_META_COLS and c != geom_col and not c.endswith('_txt')
+            ]
+            cur.execute(f'SELECT * FROM {TARGET_SCHEMA}."{table_name}" WHERE use_yn = \'y\' AND fid IS NOT NULL')
+            for db_row in cur.fetchall():
+                stored = db_row.get('sync_snapshot')
+                if not stored:
+                    continue
+                if isinstance(stored, str):
+                    stored = json.loads(stored)
+                current = _row_snapshot(dict(db_row), survey_cols, geom_col)
+                if not _snapshot_equals(current, stored):
+                    return True
+        return False
+    except Exception as e:
+        print(f"    ⚠️ [웹 변경 감지 실패] {project_id}: {e}")
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def load_qgis_layer_index(project_path):
+    """QGIS 프로젝트에서 레이어 ID와 CRS를 읽습니다."""
+    qgs_path = None
+    for name in os.listdir(project_path):
+        if name.lower().endswith('.qgs'):
+            qgs_path = os.path.join(project_path, name)
+            break
+    if not qgs_path:
+        return {}, 'EPSG:5181'
+
+    tree = ET.parse(qgs_path)
+    root = tree.getroot()
+    crs = 'EPSG:5181'
+    authid = root.find('./projectCrs/spatialrefsys/authid')
+    if authid is not None and authid.text:
+        crs = authid.text.strip()
+
+    layer_index = {}
+    for layer in root.findall('./layer-tree-group/layer-tree-layer'):
+        layer_id = layer.get('id')
+        layer_name = layer.get('name')
+        source = layer.get('source') or ''
+        gpkg_name = None
+        source_layer = layer_name
+        if '.gpkg' in source.lower():
+            gpkg_part = source.split('|')[0]
+            gpkg_name = os.path.splitext(os.path.basename(gpkg_part))[0]
+            if 'layername=' in source:
+                source_layer = source.split('layername=')[-1]
+        if layer_id:
+            layer_index[source_layer] = {
+                'layer_id': layer_id,
+                'layer_name': layer_name or source_layer,
+                'gpkg_name': gpkg_name,
+                'crs': crs
+            }
+            if gpkg_name:
+                layer_index[gpkg_name] = layer_index[source_layer]
+    return layer_index, crs
+
+
+def _attr_for_delta(val):
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, datetime):
+        if val.hour == 0 and val.minute == 0 and val.second == 0:
+            return val.strftime('%Y-%m-%d')
+        return val.strftime('%Y-%m-%d %H:%M:%S')
+    return val
+
+
+def _geom_to_layer_wkt(geom, layer_crs):
+    geom = _geom_to_wkb(geom)
+    if geom is None:
+        return None
+    transformer = Transformer.from_crs(3857, layer_crs, always_xy=True)
+    projected = shapely_transform(transformer.transform, geom)
+    return projected.wkt
+
+
+def download_project_files(project_id, project_path):
+    global client
+    if os.path.exists(project_path):
+        try:
+            shutil.rmtree(project_path)
+        except Exception:
+            pass
+    os.makedirs(project_path, exist_ok=True)
+    if not client:
+        client = login_client()
+    client.download_project(
+        project_id=project_id,
+        local_dir=project_path,
+        filter_glob="*",
+        show_progress=False,
+        force_download=True
+    )
+
+
+def wait_for_delta_apply(project_id, previous_job_id, timeout=90):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        current_job_id = get_latest_job_id(project_id)
+        if current_job_id not in (previous_job_id, "JOB_CHECK_ERROR", "NO_JOB", "PROJECT_NOT_FOUND"):
+            return True
+        conn = None
+        try:
+            conn = get_qfc_db_conn()
+            cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+            cur.execute("""
+                SELECT status
+                FROM public.core_job
+                WHERE project_id = %s::uuid
+                  AND type = 'delta_apply'
+                ORDER BY created_at DESC
+                LIMIT 1
+            """, (project_id,))
+            row = cur.fetchone()
+            if row and row['status'] in ('failed', 'error'):
+                print(f"    ❌ [delta_apply 실패] {project_id} status={row['status']}")
+                return False
+        except Exception as e:
+            print(f"    ⚠️ [delta_apply 대기 오류] {e}")
+        finally:
+            if conn:
+                conn.close()
+        time.sleep(2)
+    print(f"    ⚠️ [delta_apply 대기 시간 초과] {project_id}")
+    return False
+
+
+def push_web_changes_to_qfield(project_data):
+    """
+    웹에서 수정한 기존 행만 QFieldCloud patch delta로 올립니다.
+    웹의 신규 등록/삭제는 대상에서 제외합니다.
+    """
+    global client
+    project_id = project_data['id']
+    project_path = os.path.join(BASE_OUTPUT_DIR, project_id)
+    manage_rows = get_project_manage_rows(project_id)
+    if not manage_rows:
+        return False
+
+    try:
+        print(f"    ⬆️ [웹→앱 반영 준비] {project_data['name']}")
+        download_project_files(project_id, project_path)
+    except Exception as e:
+        if "401" in str(e) or "Unauthorized" in str(e):
+            client = login_client()
+        print(f"    ⚠️ 웹 변경 반영용 다운로드 실패: {e}")
+        return False
+
+    layer_index, default_crs = load_qgis_layer_index(project_path)
+    deltas = []
+
+    conn = None
+    try:
+        conn = get_pg_conn()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.DictCursor)
+
+        for manage in manage_rows:
+            table_name = manage['table_name']
+            gpkg_name = manage['gpkg_name']
+            layer_name = manage.get('layer_name') or gpkg_name
+            layer_meta = layer_index.get(layer_name) or layer_index.get(gpkg_name)
+            if not layer_meta:
+                print(f"        ⏭️ [스킵] 레이어 ID 없음: {gpkg_name}")
+                continue
+
+            gpkg_path = os.path.join(project_path, f"{gpkg_name}.gpkg")
+            if not os.path.exists(gpkg_path):
+                print(f"        ⏭️ [스킵] GPKG 없음: {gpkg_name}")
+                continue
+
+            gdf = gpd.read_file(gpkg_path, layer=layer_name, fid_as_index=True).reset_index()
+            app_by_fid = {}
+            geom_col = gdf.geometry.name if isinstance(gdf, gpd.GeoDataFrame) else None
+            for rec in gdf.itertuples(index=False):
+                row_dict = rec._asdict()
+                if row_dict.get('fid') is None:
+                    continue
+                app_by_fid[int(row_dict['fid'])] = row_dict
+
+            cols = _table_columns(cur, table_name)
+            col_names = [c['column_name'] for c in cols]
+            db_geom_col = next((c['column_name'] for c in cols if c['udt_name'] == 'geometry'), None)
+            survey_cols = [
+                c for c in col_names
+                if c not in SYNC_META_COLS and c != db_geom_col and not c.endswith('_txt')
+            ]
+
+            cur.execute(
+                f'SELECT * FROM {TARGET_SCHEMA}."{table_name}" WHERE use_yn = \'y\' AND fid IS NOT NULL'
+            )
+            for db_row in cur.fetchall():
+                stored = db_row.get('sync_snapshot')
+                if not stored:
+                    continue
+                if isinstance(stored, str):
+                    stored = json.loads(stored)
+                current = _row_snapshot(dict(db_row), survey_cols, db_geom_col)
+                if _snapshot_equals(current, stored):
+                    continue
+
+                fid = int(db_row['fid'])
+                app_row = app_by_fid.get(fid)
+                if not app_row:
+                    print(f"        ⏭️ [스킵] 앱에 없는 fid={fid} (웹 신규/삭제는 반영하지 않음)")
+                    continue
+
+                new_attrs = {}
+                old_attrs = {}
+                for col in survey_cols:
+                    db_val = _normalize_compare_value(db_row.get(col))
+                    app_val = _normalize_compare_value(app_row.get(col))
+                    if db_val != app_val:
+                        new_attrs[col] = _attr_for_delta(db_row.get(col))
+                        old_attrs[col] = _attr_for_delta(app_row.get(col))
+
+                new_geom = None
+                old_geom = None
+                if db_geom_col and geom_col:
+                    db_sig = _geom_signature(db_row.get(db_geom_col))
+                    app_geom_3857 = None
+                    app_geom = app_row.get(geom_col)
+                    if app_geom is not None:
+                        app_gdf = gpd.GeoSeries([app_geom], crs=gdf.crs or layer_meta['crs']).to_crs(epsg=3857)
+                        app_geom_3857 = app_gdf.iloc[0]
+                    app_sig = _geom_signature(app_geom_3857)
+                    if db_sig != app_sig:
+                        new_geom = _geom_to_layer_wkt(db_row.get(db_geom_col), layer_meta['crs'] or default_crs)
+                        old_geom = app_geom.wkt if app_geom is not None else None
+
+                if not new_attrs and new_geom is None:
+                    _refresh_sync_snapshot(cur, TARGET_SCHEMA, table_name, db_row['seq'], current, fid)
+                    continue
+
+                delta = {
+                    'uuid': str(uuid.uuid4()),
+                    'clientId': WEB_SYNC_CLIENT_ID,
+                    'localPk': str(fid),
+                    'sourcePk': str(fid),
+                    'localLayerId': layer_meta['layer_id'],
+                    'sourceLayerId': layer_meta['layer_id'],
+                    'localLayerName': layer_meta['layer_name'],
+                    'localLayerCrs': layer_meta['crs'] or default_crs,
+                    'method': 'patch',
+                    'old': {'attributes': old_attrs},
+                    'new': {'attributes': new_attrs}
+                }
+                if old_geom is not None:
+                    delta['old']['geometry'] = old_geom
+                if new_geom is not None:
+                    delta['new']['geometry'] = new_geom
+                deltas.append(delta)
+        conn.commit()
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        print(f"    ❌ [웹 변경 delta 생성 실패] {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+    if not deltas:
+        print(f"    ⏭️ [웹→앱] 올릴 수정 없음: {project_data['name']}")
+        return False
+
+    payload = {
+        'deltas': deltas,
+        'files': [],
+        'id': str(uuid.uuid4()),
+        'project': project_id,
+        'version': '1.0'
+    }
+    tmp_path = None
+    previous_job_id = get_latest_job_id(project_id)
+    try:
+        if not client:
+            client = login_client()
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='utf-8') as tmp:
+            json.dump(payload, tmp, ensure_ascii=False)
+            tmp_path = tmp.name
+        print(f"    ⬆️ [웹→앱 delta 전송] {project_data['name']} ({len(deltas)}건)")
+        client.push_delta(project_id=project_id, delta_filename=tmp_path)
+        applied = wait_for_delta_apply(project_id, previous_job_id)
+        if not applied:
+            return False
+        print(f"    ✅ [웹→앱 반영 완료] {project_data['name']}")
+        return True
+    except Exception as e:
+        if "401" in str(e) or "Unauthorized" in str(e):
+            client = login_client()
+        print(f"    ❌ [웹→앱 delta 전송 실패] {e}")
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
 # ========== 메인 실행 루프 (Infinite Loop) ==========
 # 30초 간격으로 무한 반복하며 QFieldCloud의 모든 프로젝트를 감시합니다.
 last_jobs_cache = {}
@@ -997,7 +1878,6 @@ while True:
 
         for p in current_projects:
             p_id = p['id']
-            project_path = os.path.join(BASE_OUTPUT_DIR, p_id)
 
             current_job_id = get_latest_job_id(p_id)
 
@@ -1010,9 +1890,16 @@ while True:
 
             needs_sync = (
                 p_id not in last_jobs_cache
-                or not os.path.exists(project_path)
                 or current_job_id != last_jobs_cache[p_id]
             )
+            needs_web_push = project_has_pending_web_changes(p_id)
+
+            if needs_web_push:
+                print(f"[{datetime.now()}] 📝 웹 수정 감지: {p['name']} (소유자: {p['owner']})")
+                pushed = push_web_changes_to_qfield(p)
+                if pushed:
+                    needs_sync = True
+                    current_job_id = get_latest_job_id(p_id)
 
             if needs_sync:
                 print(f"[{datetime.now()}] 🔄 변경 감지: {p['name']} (소유자: {p['owner']})")
